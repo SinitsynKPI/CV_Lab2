@@ -1,20 +1,3 @@
-"""Лабораторна робота №2. Растрові та векторні цифрові зображення.
-Рівень I (група вимог 1): ідентифікація НСК «Олімпійський» на двох знімках.
-
-Етапи:
-  1. Корекція кольору (grayscale, негатив, сепія) + нормалізація контрасту.
-  2. Векторизація (Gabor, Canny, Contours) та R&D-порівняння варіантів.
-  3. Доведення придатності ознак:
-     - моменти Ху (форма контуру),
-     - ORB у маскованій області стадіону + ratio-тест + RANSAC,
-     - негативний контроль (інший об'єкт сцени),
-     - стійкість до поворотів, масштабу, яскравості, контрасту, розмиття, шуму.
-
-Запуск:
-  python main.py                      # знімки olympiyskiy_1.jpg, olympiyskiy_2.jpg
-  python main.py a.jpg b.jpg --no-show
-"""
-
 import argparse
 import csv
 import os
@@ -23,32 +6,24 @@ import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 
-# ----------------------------- Параметри -----------------------------------
-ROOF_THRESHOLD = 210      # поріг білого даху ПІСЛЯ нормалізації контрасту
-HU_LIMIT = 0.1            # відстань Ху, нижче якої форми вважаємо збіжними
-MIN_INLIERS = 15          # мінімум inliers RANSAC для підтвердження збігу
-RATIO = 0.8               # ratio-тест Лоу
-RANSAC_PX = 4.0           # допуск RANSAC, пікселі
-ROI_GROW = 25             # розширення маски ROI навколо контуру, пікселі
+ROOF_THRESHOLD = 210
+HU_LIMIT = 0.1
+MIN_INLIERS = 15
+RATIO = 0.8
+RANSAC_PX = 4.0
+ROI_GROW = 25
 
 
-# ------------------- 1. Підготовка та корекція кольору ---------------------
 def stretch_contrast(gray, low=1.0, high=99.9):
-  """Розтягування гістограми яскравості за перцентилями.
-
-  Робить поріг даху стійким до зміни яскравості/контрасту знімка.
-  """
   lo, hi = np.percentile(gray, [low, high])
   out = (gray.astype(np.float32) - lo) * 255.0 / max(hi - lo, 1.0)
   return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def apply_color_corrections(img_bgr):
-  """Пункт 3.1: grayscale, негатив, сепія (кольорова та в градаціях сірого)."""
   gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
   negative = cv2.bitwise_not(gray)
 
-  # Ядро для порядку каналів BGR (рядки: B', G', R'; стовпці: B, G, R).
   sepia_kernel = np.array(
       [[0.131, 0.534, 0.272], [0.168, 0.686, 0.349], [0.189, 0.769, 0.393]]
   )
@@ -59,16 +34,14 @@ def apply_color_corrections(img_bgr):
   return gray, negative, sepia, sepia_gray
 
 
-# ----------------------------- 2. Векторизація -----------------------------
 def gabor_bank(gray, n_orient=8, ksize=31, sigma=4.0, lambd=8.0):
-  """Банк фільтрів Габора: максимум модуля відгуку по n напрямках."""
   g = gray.astype(np.float32) / 255.0
   responses = []
   for theta in np.arange(0, np.pi, np.pi / n_orient):
     k = cv2.getGaborKernel(
         (ksize, ksize), sigma, theta, lambd, 0.5, 0, ktype=cv2.CV_32F
     )
-    k -= k.mean()  # нульове середнє: відгук на яскравість фону відсутній
+    k -= k.mean()
     responses.append(np.abs(cv2.filter2D(g, cv2.CV_32F, k)))
   out = np.max(responses, axis=0)
   return cv2.normalize(out, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
@@ -91,14 +64,12 @@ def largest_contour(mask):
 
 
 def roof_mask(gray, thr=ROOF_THRESHOLD):
-  """Маска білого даху: нормалізація контрасту -> розмиття -> поріг -> морфологія."""
   blurred = cv2.GaussianBlur(stretch_contrast(gray), (5, 5), 0)
   _, th = cv2.threshold(blurred, thr, 255, cv2.THRESH_BINARY)
   return _clean_mask(th)
 
 
 def extract_stadium_features(gray):
-  """Пункт 3.2: Gabor, Canny, Contours. Основний контур - з маски даху."""
   blurred = cv2.GaussianBlur(gray, (5, 5), 0)
   gabor = gabor_bank(blurred)
   canny = cv2.Canny(blurred, 80, 180)
@@ -124,20 +95,16 @@ def iou(c_a, c_b, shape):
 
 
 def variant_contours(img_bgr, feats):
-  """R&D: найбільший контур для різних комбінацій корекції та векторизації."""
   gray, negative, _, sepia_gray = apply_color_corrections(img_bgr)
   out = {}
   out["Grayscale + поріг"] = feats["contour"]
   out["Сепія + поріг"] = largest_contour(roof_mask(sepia_gray))[0]
-  # негатив: стадіон темний, тому інверсний поріг (еквівалент grayscale)
   neg = cv2.GaussianBlur(stretch_contrast(negative), (5, 5), 0)
   _, th = cv2.threshold(neg, 255 - ROOF_THRESHOLD, 255, cv2.THRESH_BINARY_INV)
   out["Негатив + інв. поріг"] = largest_contour(_clean_mask(th))[0]
-  # Canny: з'єднуємо краї та беремо найбільшу область
   k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
   ce = cv2.morphologyEx(feats["canny"], cv2.MORPH_CLOSE, k, iterations=2)
   out["Canny + замикання"] = largest_contour(ce)[0]
-  # Gabor: поріг Оцу по відгуку
   _, gt = cv2.threshold(
       feats["gabor"], 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
   )
@@ -145,7 +112,6 @@ def variant_contours(img_bgr, feats):
   return out
 
 
-# --------------------- 3. Порівняння (ідентифікація) -----------------------
 def roi_mask(shape, contour, grow=ROI_GROW):
   m = filled(contour, shape)
   return cv2.dilate(m, np.ones((grow, grow), np.uint8))
@@ -158,7 +124,6 @@ def hu_distance(c_a, c_b):
 
 
 def match_orb_roi(gray1, c1, gray2, c2, nfeatures=2000):
-  """ORB лише в області стадіону + ratio-тест Лоу + RANSAC (подібність)."""
   res = {"kp1": [], "kp2": [], "good": [], "inliers": [], "n_good": 0,
          "n_inliers": 0, "scale": float("nan"), "n_kp1": 0, "n_kp2": 0}
   if c1 is None or c2 is None:
@@ -184,12 +149,11 @@ def match_orb_roi(gray1, c1, gray2, c2, nfeatures=2000):
   if M is not None:
     res["inliers"] = [m for m, k in zip(good, inl.ravel()) if k]
     res["n_inliers"] = int(inl.sum())
-    res["scale"] = float(np.hypot(M[0, 0], M[1, 0]))  # масштаб 1 -> 2
+    res["scale"] = float(np.hypot(M[0, 0], M[1, 0]))
   return res
 
 
 def pick_control_contour(contours, stadium):
-  """Контрольний об'єкт: найбільший інший контур сцени (не стадіон)."""
   sx, sy, sw, sh = cv2.boundingRect(stadium)
   for c in contours:
     if cv2.contourArea(c) < 800:
@@ -201,9 +165,7 @@ def pick_control_contour(contours, stadium):
   return None
 
 
-# --------------------------- Перетворення знімка ---------------------------
 def rotate_expand(img, angle):
-  """Поворот на полотні збільшеного розміру (без обрізання)."""
   h, w = img.shape[:2]
   M = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
   cos, sin = abs(M[0, 0]), abs(M[0, 1])
@@ -240,7 +202,6 @@ def evaluate_pair(gray1, c1, img2):
   return hu, m, ok
 
 
-# ------------------------------ Візуалізація -------------------------------
 def pad_to_height(img, h):
   if img.shape[0] >= h:
     return img
@@ -325,7 +286,6 @@ def write_csv(path, rows, fields):
     w.writerows(rows)
 
 
-# --------------------------------- Основне ---------------------------------
 def run_experiment(img1_path, img2_path, output_dir="results_olympiyskiy",
                    show=True):
   os.makedirs(output_dir, exist_ok=True)
@@ -355,7 +315,6 @@ def run_experiment(img1_path, img2_path, output_dir="results_olympiyskiy",
         f"ratio-тест: {m['n_good']}, RANSAC inliers: {m['n_inliers']}")
   print(f"Масштаб за RANSAC: {scale_orb:.3f} (за контуром: {scale_area:.3f})")
 
-  # Негативний контроль: інший об'єкт сцени
   ctrl = pick_control_contour(f1["contours"], c1)
   control_rows = []
   if ctrl is not None:
@@ -373,7 +332,6 @@ def run_experiment(img1_path, img2_path, output_dir="results_olympiyskiy",
   else:
     print("Контрольний об'єкт не знайдено.")
 
-  # R&D: яка комбінація дає стабільний контур стадіону
   v1, v2 = variant_contours(img1, f1), variant_contours(img2, f2)
   ref1, ref2 = c1, c2
   rnd_rows = []
@@ -388,21 +346,19 @@ def run_experiment(img1_path, img2_path, output_dir="results_olympiyskiy",
     print(f"{name:24s}{i1:8.3f}{i2:8.3f}{h:12.3e}")
   print("(IoU рахується відносно контуру Grayscale + поріг, перевіреного візуально)")
 
-  # Стійкість до перетворень другого знімка
   rob_rows = []
   print("=== Стійкість (знімок 2 перетворюється, знімок 1 - еталон) ===")
   print(f"{'Перетворення':18s}{'Hu':>12s}{'ratio':>7s}{'inliers':>9s}  Висновок")
   for name, fn in build_transforms():
     try:
       hu_t, mt, ok = evaluate_pair(gray1, c1, fn(img2))
-    except Exception as e:  # контур не знайдено тощо
+    except Exception as e:
       hu_t, mt, ok = float("nan"), {"n_good": 0, "n_inliers": 0}, False
     rob_rows.append({"transform": name, "hu": hu_t, "ratio": mt["n_good"],
                      "inliers": mt["n_inliers"], "ok": ok})
     print(f"{name:18s}{hu_t:12.3e}{mt['n_good']:7d}{mt['n_inliers']:9d}  "
           f"{'впізнано' if ok else 'НЕ впізнано'}")
 
-  # Файли
   save_rnd_figure(img1, img2, f1, f2, c1, c2,
                   os.path.join(output_dir, "rnd_olympiyskiy.png"))
   save_identification_figure(img1, img2, c1, c2, m, hu,
